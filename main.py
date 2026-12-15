@@ -1,152 +1,144 @@
-"""Minimum pushes for a batch of walled Sokoban levels."""
 import os
 
 
-# Translate the seven input symbols directly to binary strings.
 TABLES = [
     bytes.maketrans(b'#.BP*+G', bits)
     for bits in (b'0010100', b'0000111', b'0001010', b'0111111')
 ]
 
 
+def assignment(layout, u, v, dist):
+    i = layout.bit_length()
+    j = (layout & -layout).bit_length()
+    # The last table is v on two-goal boards and a separate table on three.
+    if v is dist:
+        return min(u[i] + v[j], u[j] + v[i])
+    layout &= layout - 1
+    k = (layout & -layout).bit_length()
+    return min(u[i]+v[j]+dist[k], u[i]+v[k]+dist[j], u[j]+v[i]+dist[k],
+               u[j]+v[k]+dist[i], u[k]+v[i]+dist[j], u[k]+v[j]+dist[i])
+
+
 def solve(board, width):
-    # One bit per cell, including the outer wall to separate successive rows.
+    # Keep the walls between rows. Only the ends of the bitboards are trimmed.
+    board = board.strip(b'#')
     boxes, goals, player, floor = [int(board.translate(t), 2) for t in TABLES]
-    if not boxes & ~goals:
+    if boxes & goals == boxes:
         return 0
-    count = boxes.bit_count()
-    goal_count = goals.bit_count()
-    if count > goal_count:
+    if (count := boxes.bit_count()) > (goal_count := goals.bit_count()):
         return -1
 
-    # Pull backwards with other boxes removed. Each predecessor needs
-    # ground both for the box and for the player standing behind it.
-    # Only balanced two- and three-box boards use one table per goal.
-    # Otherwise a single multi-source wave gives nearest-goal distances.
     match = count == goal_count and count in (2, 3)
-    # Support squares for reverse pulls depend only on the walls.
     left, right = floor >> 1, floor << 1
     above, below = floor >> width, floor << width
     distance = []
-    live = bound = 0
-    while goals:
-        area = frontier = (goals & -goals) if match else goals
-        goals ^= frontier
-        # A single set bit's bit_length gives a 1-based square index.
-        # A cost of 41 rules this assignment out under the contest bound.
-        dist = [41] * (len(board) + 1)
+    pending = [goals]
+    bound = live = 0
+    if count == goal_count == 4:
+        can = boxes
+        # Price each mandatory goal by relaxed push layers, skipping one in four.
+        while missing := goals & ~can:
+            pending.append(missing)
+            old = can
+            can |= floor & (((can & right) << 1) | ((can & left) >> 1) |
+                            ((can & below) << width) | ((can & above) >> width))
+            if old == can:
+                return -1
+        del pending[2::4]
+        bound = sum(map(int.bit_count, pending[1:]))
+
+    # Separate waves for exact matching. Otherwise seed one shared wave.
+    remaining = goals
+    while remaining:
+        if match:
+            pending = [remaining & -remaining]
+        remaining ^= pending[0]
+        area = frontier = pending.pop()
+        steps = -len(pending)
+        dist = [41] * 145  # One-based, at most 12 x 12 cells and 40 pushes.
         distance.append(dist)
-        steps = 0
-        while frontier:
+        while frontier or pending:
             if not match:
                 bound += steps * (frontier & boxes).bit_count()
             while frontier:
-                bit = frontier & -frontier
-                frontier ^= bit
-                dist[bit.bit_length()] = steps
+                i = frontier.bit_length()
+                dist[i] = steps
+                frontier ^= 1 << (i - 1)
             frontier = (floor ^ area) & (
                 ((area << 1) & left) | ((area >> 1) & right) |
                 ((area << width) & above) | ((area >> width) & below))
+            if pending:
+                frontier |= pending.pop() & ~area
             area |= frontier
             steps += 1
         live |= area
-    if boxes & ~live:
-        return -1
 
-    def assignment(layout):
-        # Enumerate the 2! or 3! ways of matching boxes to distinct goals.
-        i = layout.bit_length()
-        j = (layout & -layout).bit_length()
-        if count == 2:
-            return min(u[i] + v[j], u[j] + v[i])
-        rest = layout & (layout - 1)
-        k = (rest & -rest).bit_length()
-        return min(u[i]+v[j]+w[k], u[i]+v[k]+w[j], u[j]+v[i]+w[k],
-                   u[j]+v[k]+w[i], u[k]+v[i]+w[j], u[k]+v[j]+w[i])
-
-    # A push shortens one box's optimistic distance by at most one.
-    # Thus f = pushes + sum of distances never decreases along a path.
-    # Use a stack per integer f to prefer deeper paths on ties.
     if match:
         u, v = distance[:2]
-        w = dist  # The last table is needed only for the third goal.
-        bound = assignment(boxes)
-        costs = {boxes: bound}
-    # The contest guarantees that every solvable board needs at most 40 pushes.
-    if bound > 40:
+        bound = assignment(boxes, u, v, dist)
+    if boxes & ~live or bound > 40:
         return -1
-    # In small rooms, finishing the walk usually costs less than computing
-    # a separate stopping mask. This threshold only chooses the walk method.
     early_stop = count <= 2 and floor.bit_count() > 42
-    directions = ((1, True), (1, False), (width, True), (width, False))
+    directions = (1, -1, width, -width)
     seen = {}
-    buckets = [[] for _ in range(41)]
-    buckets[bound].append((boxes, player, 0))
-    for score, stack in enumerate(buckets):
-        while stack:
-            boxes, reach, depth = stack.pop()
-            if depth == score:
+    # A nonempty bucket links to the previous head in its last field.
+    buckets = [()] * 41
+    buckets[bound] = boxes, player, 0, bound, ()
+    for score in range(bound, 41):
+        while buckets[score]:
+            boxes, reach, depth, raw, buckets[score] = buckets[score]
+            if depth == raw and boxes & goals == boxes:
                 return depth
-            # Consistency makes the first expansion of each component optimal.
-            # Save only player positions whose pushes are accounted for.
-            old = seen.get(boxes, 0)
-            if reach & old:
+            if reach & (old := seen.get(boxes, 0)) or depth == 40:
                 continue
             free = floor ^ boxes
-            # All pushes start and end next to a box.
+            # Once all potential pushing positions are reachable, we can stop.
             needed = early_stop and free & (
                 (boxes << width) | (boxes >> width) | (boxes << 1) | (boxes >> 1))
-            # Reuse cells found vertically in the same horizontal sweep.
-            # Mask each step separately so no walk can cut through a corner.
-            before = 0
-            while before != reach:
+            while True:
                 before = reach
-                reach |= free & ((reach << width) | (reach >> width))
                 reach |= free & ((reach << 1) | (reach >> 1))
-                if needed and reach & needed == needed:
+                reach |= free & ((reach << width) | (reach >> width))
+                if (needed and reach & needed == needed) or before == reach:
                     break
             seen[boxes] = old | reach
-            # The initial boxes and every subsequent destination are live.
             targets = live ^ boxes
             depth += 1
-            for step, forward in directions:
-                if forward:
+            for step in directions:
+                if step > 0:
                     movable = (reach << step) & boxes & (targets >> step)
                 else:
-                    movable = (reach >> step) & boxes & (targets << step)
+                    movable = (reach >> -step) & boxes & (targets << -step)
                 while movable:
                     box = movable & -movable
-                    movable ^= box
-                    to = box << step if forward else box >> step
+                    movable -= box
+                    to = box << step if step > 0 else box >> -step
                     moved = boxes ^ box ^ to
-                    if match:
-                        h = costs.get(moved)
-                        if h is None:
-                            costs[moved] = h = assignment(moved)
-                        cost = depth + h
-                    else:
-                        cost = score + 1 + dist[to.bit_length()] - dist[box.bit_length()]
+                    # After a push the player is on the old box square.
+                    if moved in seen and box & seen[moved]:
+                        continue
+                    cost = (depth + assignment(moved, u, v, dist) if match else
+                            raw + 1 + dist[to.bit_length()] - dist[box.bit_length()])
                     if cost <= 40:
-                        buckets[cost].append((moved, box, depth))
+                        # Four-box estimates can be negative. Clamp only the priority.
+                        slot = cost if cost >= depth else depth
+                        buckets[slot] = moved, box, depth, cost, buckets[slot]
     return -1
 
 
 if __name__ == '__main__':
-    src = os.getenv('MAKEFUN_INPUT_DIR', '/input') + '/'
-    dst = os.getenv('MAKEFUN_OUTPUT_DIR', '/output') + '/'
-    name = os.listdir(src)[0]  # The harness mounts exactly one input file.
-    f = open(src + name, 'rb')
-    lines = f.read().splitlines()
+    src = os.environ.get('MAKEFUN_INPUT_DIR', '/input') + '/'
+    dst = os.environ.get('MAKEFUN_OUTPUT_DIR', '/output') + '/'
+    name, = os.listdir(src)  # The harness mounts exactly one input file.
+    f = open(src + name, 'rb', 0)
+    lines = f.read().split()[1:]
     f.close()
-    answers = []
-    i = 1
-    for _ in range(int(lines[0])):
-        rows, width = map(int, lines[i].split())
-        end = i + 1 + rows
-        answers.append(str(solve(b''.join(lines[i+1:end]), width)))
-        i = end
+    answers = b''
+    while lines:
+        rows, width = int(lines.pop(0)), int(lines.pop(0))
+        answers += b'%d\n' % solve(b''.join(lines[:rows]), width)
+        del lines[:rows]
     f = open(dst + name[:-3] + '.out', 'wb')
-    f.write(('\n'.join(answers) + '\n').encode())
+    f.write(answers)
     f.close()
-    # All files are closed. This single-use process needs no shutdown hooks.
     os._exit(0)
