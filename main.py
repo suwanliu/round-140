@@ -1,51 +1,49 @@
 import os
 
 
-TABLES = [
-    bytes.maketrans(b'#.BP*+G', bits)
-    for bits in (b'0010100', b'0000111', b'0001010', b'0111111')
-]
+TABLES = tuple(map(bytes.maketrans, (b'#.BP*+G',) * 4,
+                   (b'0010100', b'0000111', b'0001010', b'0111111')))
 
 
-# Build the read-only, one-based cell masks once for the entire batch.
-def solve(board, width, bits=[0] + [1 << i for i in range(432)]):
+# One-based masks. The third board ends at bit 264 + 118 after trimming.
+def solve(board, width, bits=[0, *map((1).__lshift__, range(382))]):
     # Leave the side walls in place between consecutive rows.
-    board = board.strip(b'#')
-    boxes, goals, player, floor = [int(board.translate(t), 2) for t in TABLES]
-    if (count := boxes.bit_count()) > (goal_count := goals.bit_count()):
-        return -1
-
-    match = count == goal_count in (2, 3)
-    grid = floor
-    frontier = goals
+    boxes, goals, player, floor = map(int, map(board.strip(b'#').translate, TABLES), (2, 2, 2, 2))
+    # A parked box needs floor on opposite sides to make a first push.
+    if fixed := boxes & goals:
+        floor &= ~fixed | floor << 1 & floor >> 1 | floor << width & floor >> width
+        boxes &= floor
+        goals &= floor
+    match = (count := boxes.bit_count()) == goals.bit_count() in (2, 3)
+    grid, frontier = floor, goals
     if match:
-        # One 144-bit board per goal, with simultaneous reverse pushes.
-        # Trimming the outside wall leaves at most 118 bits per copy.
+        # One 132-bit board per goal, with simultaneous reverse pushes.
+        # At most 118 cells, then 14 guard bits for shifts of at most 12.
         lo, hi = goals & -goals, bits[goals.bit_length()]
-        frontier = lo | hi << 144 | (goals ^ hi ^ lo) << 288
-        grid *= 1 | 1 << 144 | 1 << 288
+        frontier = lo | hi << 132 | (goals ^ hi ^ lo) << 264
+        grid |= grid << 132 | grid << 264
     left, right = grid >> 1, grid << 1
-    above, below = grid >> width, grid << width
     # An unreachable pairing alone exceeds the 40-push cap.
-    dist = [41] * 433
-    steps = 0
-    live = frontier
+    dist = [41] * 383
+    steps, live = 0, frontier
     while frontier:
         while frontier:
             dist[i := frontier.bit_length()] = steps
             frontier -= bits[i]
         frontier = (grid ^ live) & (
             live << 1 & left | live >> 1 & right |
-            live << width & above | live >> width & below)
+            live << width & grid >> width | live >> width & grid << width)
         live |= frontier
         steps += 1
     if match:
-        live = floor & (live | live >> 144 | live >> 288)
+        live = floor & (live | live >> 132 | live >> 264)
         # The first usable index in each goal table is one.
-        u, v, dist = dist, dist[144:289], dist[288:]
-    if boxes & ~live:
+        u, v, dist = dist, dist[132:265], dist[264:]
+    if boxes & ~live or count > goals.bit_count():
         return -1
-    early_stop = floor.bit_count() > 42
+    # Stop early on spacious boards. Small rooms fill quickly enough
+    # that computing all potential stands can cost more than it saves.
+    early = floor.bit_count() > 20 * count
     directions = (1, -1, width, -width)
     seen = {}
     # The root has no competitors. Score each push on insertion, with
@@ -62,16 +60,15 @@ def solve(board, width, bits=[0] + [1 << i for i in range(432)]):
             if reach & (old := seen.get(boxes, 0)):
                 continue
             free = floor ^ boxes
-            # In a blocked 2x2 square no box can be the first to move.
-            # Skip the cost on short searches, then check even tied moves.
-            if count == 4 and len(seen) >= 5:
-                pair = free | free >> 1
-                gap = ~(pair | pair >> width)
-                gap |= gap << 1
-                if (gap | gap << width) & boxes & ~goals:
+            # Anchor each 2x2 at its highest bit, including squares that
+            # extend into the trimmed wall below bit zero.
+            if count == 4:
+                pair = free | free << 1
+                gap = ~(pair | pair << width)
+                gap |= gap >> 1
+                if (gap | gap >> width) & boxes & ~goals:
                     continue
-            # Once all potential pushing positions are reachable, we can stop.
-            needed = early_stop and free & (
+            needed = early and free & (
                 boxes << width | boxes >> width | boxes << 1 | boxes >> 1)
             while True:
                 before = reach
@@ -95,13 +92,17 @@ def solve(board, width, bits=[0] + [1 << i for i in range(432)]):
                         # or two boxes over all 2 or 6 assignments.
                         k = rest.bit_length()
                         a, b = u[j]+v[k], u[k]+v[j]
-                        if count == 2:
-                            cost = depth + (a if a < b else b)
-                        else:
+                        if count == 3:
                             h = (rest & -rest).bit_length()
-                            cost = depth + min(
-                                a+dist[h], b+dist[h], u[j]+v[h]+dist[k],
-                                u[k]+v[h]+dist[j], u[h]+v[j]+dist[k], u[h]+v[k]+dist[j])
+                            a = min(a+dist[h], b+dist[h], u[j]+v[h]+dist[k],
+                                    u[k]+v[h]+dist[j], u[h]+v[j]+dist[k], u[h]+v[k]+dist[j])
+                        elif b < a:
+                            a = b
+                        # All other boxes parked, at most one more push in line.
+                        # Negative indices probe masks above the 118-bit board.
+                        if a < 2 and rest | bits[j + a*step] == goals:
+                            return depth + a
+                        cost = depth + a
                     else:
                         cost = score + 1 + dist[j] - dist[i]
                     if cost <= 40:
@@ -112,14 +113,15 @@ def solve(board, width, bits=[0] + [1 << i for i in range(432)]):
 if __name__ == '__main__':
     src = os.getenv('MAKEFUN_INPUT_DIR', '/input') + '/'
     dst = os.getenv('MAKEFUN_OUTPUT_DIR', '/output') + '/'
-    name, = os.listdir(src)  # The harness mounts exactly one input file.
+    name, = os.listdir(src)
     f = open(src + name, 'rb', 0)
     lines = f.read().split()[1:]
     f.close()
     out = open(dst + name[:-3] + '.out', 'wb')
     while lines:
-        rows, width = int(lines.pop(0)), int(lines.pop(0))
-        out.write(b'%d\n' % solve(b''.join(lines[:rows]), width))
+        rows, width = map(int, lines[:2])
+        rows += 2
+        out.write(b'%d\n' % solve(b''.join(lines[2:rows]), width))
         del lines[:rows]
     out.close()
     os._exit(0)
